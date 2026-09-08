@@ -8,69 +8,83 @@ import { eq } from 'drizzle-orm';
 import rateLimit from 'express-rate-limit';
 
 export const validate =
-    (schema: z.ZodType) =>
-    async (req: Request, res: Response, next: NextFunction) => {
-        const result = await schema.safeParseAsync(req.body);
+	(schema: z.ZodType) =>
+	async (req: Request, res: Response, next: NextFunction) => {
+		const result = await schema.safeParseAsync(req.body);
 
-        if (result.error) {
-            throw apiError.badRequest('Validation error', result.error.issues);
-        }
+		if (result.error) {
+			throw apiError.badRequest('Validation error', result.error.issues);
+		}
 
-        req.body = result.data;
-        next();
-    };
+		req.body = result.data;
+		next();
+	};
 
 export const authenticate = async (
-    req: Request,
-    res: Response,
-    next: NextFunction,
+	req: Request,
+	res: Response,
+	next: NextFunction,
 ) => {
-    try {
-        const header = req.headers['authorization'];
+	try {
+		const header = req.headers['authorization'];
 
-        if (!header || !header.startsWith('Bearer ')) {
-            throw apiError.badRequest('Invalid authorization header');
-        }
+		if (!header || !header.startsWith('Bearer ')) {
+			throw apiError.badRequest('Invalid authorization header');
+		}
 
-        const token = header.split(' ')[1];
-        if (!token) {
-            throw apiError.unauthorized('Not authorized for the action');
-        }
+		const token = header.split(' ')[1];
+		if (!token) {
+			throw apiError.unauthorized('Not authorized for the action');
+		}
 
-        const decoded = (await verifyAccessToken(token)) as {
-            id: string;
-            role: string;
-        };
+		const decoded = (await verifyAccessToken(token)) as {
+			id: string;
+			role: string;
+		};
 
-        const [user] = await db
-            .select({
-                id: usersTable.id,
-                role: usersTable.role,
-            })
-            .from(usersTable)
-            .where(eq(usersTable.id, decoded.id));
+		const [user] = await db
+			.select({
+				id: usersTable.id,
+				role: usersTable.role,
+			})
+			.from(usersTable)
+			.where(eq(usersTable.id, decoded.id));
 
-        if (!user) {
-            throw apiError.unauthorized('User no longer exists');
-        }
+		if (!user) {
+			throw apiError.unauthorized('User no longer exists');
+		}
 
-        req.user = {
-            id: user.id,
-            role: user.role,
-        };
+		req.user = {
+			id: user.id,
+			role: user.role,
+		};
 
-        next();
-    } catch (error) {
-        next(apiError.unauthorized('Invalid or expired token'));
-    }
+		next();
+	} catch (error) {
+		next(apiError.unauthorized('Invalid or expired token'));
+	}
 };
 
 export const forgotPasswordLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 3,
-    message: {
-        message: 'Too many password reset attempts! Try again later.',
-    },
-    standardHeaders: true,
-    legacyHeaders: false,
+	windowMs: 15 * 60 * 1000,
+	max: 3,
+	message: {
+		message: 'Too many password reset attempts! Try again later.',
+	},
+	standardHeaders: true,
+	legacyHeaders: false,
+});
+
+export const refreshRateLimiter = rateLimit({
+	windowMs: 15 * 60 * 1000,
+	max: 10,
+	standardHeaders: true,
+	legacyHeaders: false,
+	handler: (req: Request, res: Response, next: NextFunction) => {
+		next(
+			apiError.tooManyRequests(
+				'Too many refresh attempts. You have reached your limit. Please try again later!',
+			),
+		);
+	},
 });
