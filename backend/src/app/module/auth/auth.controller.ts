@@ -12,20 +12,12 @@ import {
 } from './auth.service.js';
 import apiResponse from '../../common/utils/apiResponse.js';
 import apiError from '../../common/utils/apiError.js';
-import type { CookieOptions } from 'express';
-
-const isProduction = process.env.NODE_ENV === 'production';
-
-const cookieOptions: CookieOptions = {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
-};
+import { refreshCookieOptions } from '../../common/utils/authCookie.js';
 
 const signup = async (req: Request, res: Response) => {
-    const { user, accessToken } = await signupService(req.body);
+    const { user, accessToken, refreshToken } = await signupService(req.body);
 
-    res.cookie('refreshToken', user.refreshToken, cookieOptions);
+    res.cookie('refreshToken', refreshToken, refreshCookieOptions);
 
     return apiResponse.created(res, 'User created successfully', {
         user,
@@ -34,9 +26,9 @@ const signup = async (req: Request, res: Response) => {
 };
 
 const signin = async (req: Request, res: Response) => {
-    const { user, accessToken } = await signinService(req.body);
+    const { user, accessToken, refreshToken } = await signinService(req.body);
 
-    res.cookie('refreshToken', user.refreshToken, cookieOptions);
+    res.cookie('refreshToken', refreshToken, refreshCookieOptions);
 
     return apiResponse.ok(res, 'User logged in successfully', {
         user,
@@ -53,11 +45,7 @@ const signout = async (req: Request, res: Response) => {
 
     await signoutService(user);
 
-    res.clearCookie('refreshToken', {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'strict',
-    });
+    res.clearCookie('refreshToken', refreshCookieOptions);
 
     return apiResponse.ok(res, 'User logged out successsfully');
 };
@@ -69,13 +57,14 @@ const refresh = async (req: Request, res: Response) => {
         throw apiError.unauthorized('Invalid or expired token');
     }
 
-    const { accessToken, user } = await refreshService(refreshToken);
+    const { accessToken, user, refreshToken: newRefreshToken } =
+        await refreshService(refreshToken);
 
     if (!user) {
         throw apiError.notFound('User not found');
     }
 
-    res.cookie('refreshToken', user.refreshToken, cookieOptions);
+    res.cookie('refreshToken', newRefreshToken, refreshCookieOptions);
 
     return apiResponse.ok(res, 'Token refreshed successfully', {
         accessToken,

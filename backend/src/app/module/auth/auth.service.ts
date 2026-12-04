@@ -1,6 +1,10 @@
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from '../../common/db/index.js';
-import { userPublicColumns, usersTable } from '../../common/db/schema.js';
+import {
+    refreshTokensTable,
+    userPublicColumns,
+    usersTable,
+} from '../../common/db/schema.js';
 import apiError from '../../common/utils/apiError.js';
 import {
     compareUserPassword,
@@ -88,10 +92,13 @@ export const signupService = async ({
 
         await tx
             .update(usersTable)
-            .set({ refreshToken, verificationToken: hashedToken })
+            .set({
+                refreshToken: await generateHashedToken(refreshToken),
+                verificationToken: hashedToken,
+            })
             .where(eq(usersTable.id, user.id));
 
-        return { user: { ...user, refreshToken }, accessToken };
+        return { user, accessToken, refreshToken };
     });
 };
 
@@ -128,7 +135,7 @@ export const signinService = async ({
 
     const [updatedUser] = await db
         .update(usersTable)
-        .set({ refreshToken })
+        .set({ refreshToken: await generateHashedToken(refreshToken) })
         .where(eq(usersTable.id, user.id))
         .returning({
             id: usersTable.id,
@@ -137,7 +144,6 @@ export const signinService = async ({
             email: usersTable.email,
             role: usersTable.role,
             emailVerified: usersTable.emailVerified,
-            refreshToken: usersTable.refreshToken,
             createdAt: usersTable.createdAt,
         });
 
@@ -145,7 +151,7 @@ export const signinService = async ({
         throw apiError.badRequest('Failed to create a user');
     }
 
-    return { user: updatedUser, accessToken };
+    return { user: updatedUser, accessToken, refreshToken };
 };
 
 export const signoutService = async (user: { id: string; role: string }) => {
@@ -153,30 +159,57 @@ export const signoutService = async (user: { id: string; role: string }) => {
         .update(usersTable)
         .set({ refreshToken: null })
         .where(eq(usersTable.id, user.id));
+
+    await db
+        .delete(refreshTokensTable)
+        .where(eq(refreshTokensTable.userId, user.id));
 };
 
-export const refreshService = async (refreshToken: string) => {
-    let decoded;
-    try {
-        decoded = (await verifyRefreshToken(refreshToken)) as {
-            id: string;
-            role: string;
-        };
-    } catch (error) {
-        throw apiError.unauthorized(
-            'Your session has expired. Please log in again.',
-        );
-    }
-    if (!decoded || !decoded.id) {
-        throw apiError.unauthorized('Invalid refresh token');
+export const getUserForRefreshToken = async (refreshToken: string) => {
+    const tokenHash = await generateHashedToken(refreshToken);
+    let decoded: { id: string; role: string } | undefined;
+
+    if (refreshToken.split('.').length === 3) {
+        try {
+            decoded = (await verifyRefreshToken(refreshToken)) as {
+                id: string;
+                role: string;
+            };
+        } catch {
+            throw apiError.unauthorized(
+                'Your session has expired. Please log in again.',
+            );
+        }
     }
 
     const [user] = await db
         .select({ ...userPublicColumns, refreshToken: usersTable.refreshToken })
         .from(usersTable)
-        .where(eq(usersTable.id, decoded.id));
+        .where(
+            decoded
+                ? eq(usersTable.id, decoded.id)
+                : eq(usersTable.refreshToken, tokenHash),
+        );
 
-    if (!user || user.refreshToken !== refreshToken) {
+    if (!user || !user.refreshToken) {
+        throw apiError.unauthorized('Token is invalid or has been revoked');
+    }
+
+    const storedRefreshToken = user.refreshToken;
+    if (
+        storedRefreshToken !== tokenHash &&
+        storedRefreshToken !== refreshToken
+    ) {
+        throw apiError.unauthorized('Token is invalid or has been revoked');
+    }
+
+    return user;
+};
+
+export const refreshService = async (refreshToken: string) => {
+    const user = await getUserForRefreshToken(refreshToken);
+    const storedRefreshToken = user.refreshToken;
+    if (!storedRefreshToken) {
         throw apiError.unauthorized('Token is invalid or has been revoked');
     }
 
@@ -190,10 +223,16 @@ export const refreshService = async (refreshToken: string) => {
         role: user.role,
     });
 
+    const newRefreshTokenHash = await generateHashedToken(newRefreshToken);
     const [updatedUser] = await db
         .update(usersTable)
-        .set({ refreshToken: newRefreshToken })
-        .where(eq(usersTable.id, user.id))
+        .set({ refreshToken: newRefreshTokenHash })
+        .where(
+            and(
+                eq(usersTable.id, user.id),
+                eq(usersTable.refreshToken, storedRefreshToken),
+            ),
+        )
         .returning({
             id: usersTable.id,
             firstName: usersTable.firstName,
@@ -201,11 +240,14 @@ export const refreshService = async (refreshToken: string) => {
             email: usersTable.email,
             role: usersTable.role,
             emailVerified: usersTable.emailVerified,
-            refreshToken: usersTable.refreshToken,
             createdAt: usersTable.createdAt,
         });
 
-    return { user: updatedUser, accessToken };
+    if (!updatedUser) {
+        throw apiError.unauthorized('Token is invalid or has been revoked');
+    }
+
+    return { user: updatedUser, accessToken, refreshToken: newRefreshToken };
 };
 
 export const profileService = async (userId: string) => {

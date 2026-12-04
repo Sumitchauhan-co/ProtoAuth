@@ -7,7 +7,7 @@ import api from '@/api/axios';
 import { isAxiosError } from 'axios';
 import useAuthStore from '@/store/store';
 import { Button } from '../components/ui/button';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 interface SigninType {
     email: string;
@@ -24,6 +24,9 @@ const OidcSignin = () => {
     const clientId = oidcParams.client_id;
 
     const [appName, setAppName] = useState<string>('');
+    const [checkingSession, setCheckingSession] = useState(true);
+    const sessionCheckStarted = useRef(false);
+    const oidcQuery = searchParams.toString();
 
     const {
         register,
@@ -41,7 +44,9 @@ const OidcSignin = () => {
                     ...oidcParams,
                 });
 
-                signin(res.data);
+                if (res.data.data?.user) {
+                    signin(res.data);
+                }
 
                 if (res.data.data?.redirectUrl) {
                     window.location.href = res.data.data.redirectUrl;
@@ -68,6 +73,43 @@ const OidcSignin = () => {
     };
 
     useEffect(() => {
+        if (sessionCheckStarted.current) return;
+        sessionCheckStarted.current = true;
+
+        const completeExistingSession = async () => {
+            try {
+                const params = Object.fromEntries(
+                    new URLSearchParams(oidcQuery).entries(),
+                );
+                const res = await api.post('/o/authenticate/session', params);
+                const redirectUrl = res.data.data?.redirectUrl;
+
+                if (!redirectUrl) {
+                    throw new Error('Could not complete the existing session');
+                }
+
+                window.location.assign(redirectUrl);
+            } catch (error) {
+                if (
+                    !isAxiosError(error) ||
+                    error.response?.status !== 401
+                ) {
+                    toast.error(
+                        isAxiosError(error)
+                            ? error.response?.data?.message ||
+                                  'Could not verify the existing session'
+                            : 'Could not verify the existing session',
+                    );
+                }
+            } finally {
+                setCheckingSession(false);
+            }
+        };
+
+        void completeExistingSession();
+    }, [oidcQuery]);
+
+    useEffect(() => {
         const fetchAppName = async () => {
             if (!clientId) return;
             try {
@@ -81,6 +123,17 @@ const OidcSignin = () => {
         };
         fetchAppName();
     }, [clientId]);
+
+    if (checkingSession) {
+        return (
+            <div
+                className="flex min-h-screen w-full items-center justify-center bg-white px-6 text-neutral-500 dark:bg-black dark:text-neutral-400"
+                role="status"
+            >
+                Checking your session...
+            </div>
+        );
+    }
 
     return (
         <div className="flex min-h-screen w-full items-center justify-center bg-white dark:bg-black px-6">

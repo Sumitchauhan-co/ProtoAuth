@@ -3,8 +3,10 @@ import jose from 'node-jose';
 import { PUBLIC_KEY } from './utils/cert.js';
 import apiResponse from '../../common/utils/apiResponse.js';
 import apiError from '../../common/utils/apiError.js';
+import { refreshCookieOptions } from '../../common/utils/authCookie.js';
 import {
     revocationService,
+    sessionSigninService,
     signinService,
     signoutService,
     signupService,
@@ -12,7 +14,7 @@ import {
     userInfoService,
 } from './oidc.service.js';
 
-const cookieOptions: CookieOptions = {
+const idTokenCookieOptions: CookieOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',
@@ -76,7 +78,7 @@ const signin = async (req: Request, res: Response) => {
         throw apiError.badRequest('Invalid or missing OIDC parameters');
     }
 
-    const redirectUrl = await signinService(req.body, {
+    const result = await signinService(req.body, {
         response_type,
         client_id,
         redirect_uri,
@@ -87,12 +89,31 @@ const signin = async (req: Request, res: Response) => {
         code_challenge_method,
     });
 
-    if (!redirectUrl) {
+    if (!result) {
         throw apiError.badRequest('Failed to generate redirect URL');
     }
 
+    if (result.refreshToken) {
+        res.cookie('refreshToken', result.refreshToken, refreshCookieOptions);
+    }
+
     return apiResponse.ok(res, 'Successfully authenticated ', {
-        redirectUrl: redirectUrl.toString(),
+        redirectUrl: result.redirectUrl.toString(),
+        user: result.user,
+    });
+};
+
+const sessionSignin = async (req: Request, res: Response) => {
+    const refreshToken = req.cookies?.refreshToken;
+    if (!refreshToken) {
+        throw apiError.unauthorized('No active session found');
+    }
+
+    const result = await sessionSigninService(refreshToken, req.body);
+
+    return apiResponse.ok(res, 'Existing session authenticated', {
+        redirectUrl: result.redirectUrl.toString(),
+        user: result.user,
     });
 };
 
@@ -112,7 +133,7 @@ const signup = async (req: Request, res: Response) => {
         throw apiError.badRequest('Invalid or missing OIDC parameters');
     }
 
-    const redirectUrl = await signupService(req.body, {
+    const result = await signupService(req.body, {
         response_type,
         client_id,
         redirect_uri,
@@ -123,15 +144,18 @@ const signup = async (req: Request, res: Response) => {
         code_challenge_method,
     });
 
-    if (!redirectUrl) {
+    if (!result) {
         throw apiError.badRequest('Failed to generate redirect URL');
     }
+
+    res.cookie('refreshToken', result.refreshToken, refreshCookieOptions);
 
     return apiResponse.created(
         res,
         'Successfully created and authorized account',
         {
-            redirectUrl: redirectUrl.toString(),
+            redirectUrl: result.redirectUrl.toString(),
+            user: result.user,
         },
     );
 };
@@ -158,9 +182,9 @@ const signout = async (req: Request, res: Response) => {
 
     await signoutService(id_token);
 
-    res.clearCookie('refreshToken', cookieOptions);
+    res.clearCookie('refreshToken', refreshCookieOptions);
 
-    res.clearCookie('idToken', cookieOptions);
+    res.clearCookie('idToken', idTokenCookieOptions);
 
     return res.redirect(redirect_uri);
 };
@@ -172,8 +196,7 @@ const token = async (req: Request, res: Response) => {
         throw apiError.notFound('token details missing');
     }
 
-    res.cookie('refreshToken', result.refresh_token, cookieOptions);
-    res.cookie('idToken', result.id_token, cookieOptions);
+    res.cookie('idToken', result.id_token, idTokenCookieOptions);
 
     return apiResponse.ok(res, 'Successfully created token', result);
 };
@@ -218,6 +241,7 @@ export default {
     jwks,
     authenticate,
     signin,
+    sessionSignin,
     signup,
     signout,
     token,

@@ -43,7 +43,14 @@ export const usersTable = pgTable('users', {
     ),
 });
 
-const { password, ...publicColumns } = getTableColumns(usersTable);
+const {
+    password: _password,
+    refreshToken: _refreshToken,
+    verificationToken: _verificationToken,
+    resetPasswordToken: _resetPasswordToken,
+    resetPasswordExpiry: _resetPasswordExpiry,
+    ...publicColumns
+} = getTableColumns(usersTable);
 export const userPublicColumns = publicColumns;
 
 export const applicationsTable = pgTable('applications', {

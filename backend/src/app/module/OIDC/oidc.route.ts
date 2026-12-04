@@ -14,6 +14,8 @@ router.get('/o/authenticate', oidcController.authenticate);
 
 router.post('/o/authenticate/signin', oidcController.signin);
 
+router.post('/o/authenticate/session', oidcController.sessionSignin);
+
 router.post('/o/authenticate/signup', oidcController.signup);
 
 router.get('/o/authenticate/signout', oidcController.signout);

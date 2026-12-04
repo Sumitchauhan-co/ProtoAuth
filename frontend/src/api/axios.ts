@@ -9,7 +9,14 @@ const api = axios.create({
 api.interceptors.request.use((config) => {
     const token = getAccessToken();
 
-    const skipUrls = ['/api/auth/signin', '/api/auth/signup'];
+    const skipUrls = [
+        '/api/auth/signin',
+        '/api/auth/signup',
+        '/o/authenticate/signin',
+        '/o/authenticate/session',
+        '/o/authenticate/signup',
+        '/o/token',
+    ];
 
     if (skipUrls.some((url) => config.url?.includes(url))) {
         return config;
@@ -34,7 +41,11 @@ api.interceptors.response.use(
         const isAuthPost =
             originalRequest.url?.includes('/api/auth/signin') ||
             originalRequest.url?.includes('/api/auth/signup') ||
-            originalRequest.url?.includes('/api/auth/refresh');
+            originalRequest.url?.includes('/api/auth/refresh') ||
+            originalRequest.url?.includes('/o/authenticate/signin') ||
+            originalRequest.url?.includes('/o/authenticate/session') ||
+            originalRequest.url?.includes('/o/authenticate/signup') ||
+            originalRequest.url?.includes('/o/token');
 
         if (error.response?.status === 401 && !isAuthPost) {
             originalRequest._retry = true;

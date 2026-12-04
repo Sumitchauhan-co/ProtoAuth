@@ -1,4 +1,4 @@
-import { eq, and } from "drizzle-orm";
+import { eq, and, gt } from "drizzle-orm";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 
@@ -6,6 +6,7 @@ import { db } from "../../common/db/index.js";
 import {
     applicationsTable,
     authCodesTable,
+    refreshTokensTable,
     userApplicationsTable,
     usersTable,
 } from "../../common/db/schema.js";
@@ -14,8 +15,10 @@ import {
     compareUserPassword,
     generateHashedToken,
     generateHashPassword,
+    generateRefreshToken,
     generateToken,
 } from "../auth/utils/token.js";
+import { getUserForRefreshToken } from "../auth/auth.service.js";
 import { PRIVATE_KEY, PUBLIC_KEY } from "./utils/cert.js";
 
 // ==========================================
@@ -82,6 +85,8 @@ interface RevocationType {
 const getIssuer = () =>
     process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 8000}`;
 
+const OIDC_REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
 const verifyClient = async (clientId: string) => {
     const [client] = await db
         .select()
@@ -96,26 +101,16 @@ const verifyClient = async (clientId: string) => {
     return client;
 };
 
-// ==========================================
-// Services
-// ==========================================
-
-export const signinService = async (
-    { email, password }: SigninType,
-    query: SigninTypeQuery,
-) => {
+const validateAuthorizationRequest = async (query: SigninTypeQuery) => {
     const {
+        response_type,
         client_id,
         redirect_uri,
-        state,
-        response_type,
-        scope,
-        nonce,
         code_challenge,
         code_challenge_method,
     } = query;
 
-    if (!email || !password || !response_type || !client_id || !redirect_uri) {
+    if (!response_type || !client_id || !redirect_uri) {
         throw apiError.badRequest("Missing required fields");
     }
 
@@ -141,6 +136,59 @@ export const signinService = async (
         throw apiError.badRequest("Invalid redirect_uri");
     }
 
+    return client;
+};
+
+const createAuthorizationCode = async (
+    user: { id: string },
+    query: SigninTypeQuery,
+) => {
+    const {
+        client_id,
+        redirect_uri,
+        state,
+        scope,
+        nonce,
+        code_challenge,
+        code_challenge_method,
+    } = query;
+    const { token } = await generateToken();
+
+    await db.insert(authCodesTable).values({
+        code: token,
+        userId: user.id,
+        clientId: client_id,
+        redirectUri: redirect_uri,
+        expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+        scope: scope || "openid",
+        nonce: nonce || null,
+        codeChallenge: code_challenge || null,
+        codeChallengeMethod: code_challenge
+            ? code_challenge_method || "S256"
+            : null,
+    });
+
+    const redirect = new URL(redirect_uri);
+    redirect.searchParams.set("code", token);
+    if (state) redirect.searchParams.set("state", state);
+
+    return redirect;
+};
+
+// ==========================================
+// Services
+// ==========================================
+
+export const signinService = async (
+    { email, password }: SigninType,
+    query: SigninTypeQuery,
+) => {
+    if (!email || !password) {
+        throw apiError.badRequest("Missing required fields");
+    }
+
+    await validateAuthorizationRequest(query);
+
     const [user] = await db
         .select()
         .from(usersTable)
@@ -148,6 +196,16 @@ export const signinService = async (
         .limit(1);
 
     if (!user) {
+        const {
+            response_type,
+            client_id,
+            redirect_uri,
+            state,
+            scope,
+            nonce,
+            code_challenge,
+            code_challenge_method,
+        } = query;
         const signupUrl = new URL(
             `${process.env.FRONTEND_URL}/o/authenticate/signup`,
         );
@@ -167,7 +225,11 @@ export const signinService = async (
                 code_challenge_method,
             );
 
-        return signupUrl;
+        return {
+            redirectUrl: signupUrl,
+            refreshToken: null,
+            user: null,
+        };
     }
 
     const isMatch = await compareUserPassword(password, user.password);
@@ -175,66 +237,48 @@ export const signinService = async (
         throw apiError.unauthorized("Invalid credentials");
     }
 
-    const { token } = await generateToken();
-
-    await db.insert(authCodesTable).values({
-        code: token,
-        userId: user.id,
-        clientId: client_id,
-        redirectUri: redirect_uri,
-        expiresAt: new Date(Date.now() + 5 * 60 * 1000), // 5-minute window
-        scope: scope || "openid",
-        nonce: nonce || null,
-        codeChallenge: code_challenge || null,
-        codeChallengeMethod: code_challenge
-            ? code_challenge_method || "S256"
-            : null,
+    const redirectUrl = await createAuthorizationCode(user, query);
+    const refreshToken = await generateRefreshToken({
+        id: user.id,
+        role: user.role,
     });
+    await db
+        .update(usersTable)
+        .set({ refreshToken: await generateHashedToken(refreshToken) })
+        .where(eq(usersTable.id, user.id));
 
-    const redirect = new URL(redirect_uri);
-    redirect.searchParams.set("code", token);
-    if (state) redirect.searchParams.set("state", state);
+    const {
+        password: _password,
+        refreshToken: _storedRefreshToken,
+        verificationToken: _verificationToken,
+        resetPasswordToken: _resetPasswordToken,
+        resetPasswordExpiry: _resetPasswordExpiry,
+        ...publicUser
+    } = user;
+    return { redirectUrl, refreshToken, user: publicUser };
+};
 
-    return redirect;
+export const sessionSigninService = async (
+    refreshToken: string,
+    query: SigninTypeQuery,
+) => {
+    await validateAuthorizationRequest(query);
+    const user = await getUserForRefreshToken(refreshToken);
+    const redirectUrl = await createAuthorizationCode(user, query);
+    const { refreshToken: _storedRefreshToken, ...publicUser } = user;
+
+    return { redirectUrl, user: publicUser };
 };
 
 export const signupService = async (
     { email, password, firstName, lastName }: SignupType,
     query: SigninTypeQuery,
 ) => {
-    const {
-        client_id,
-        redirect_uri,
-        state,
-        response_type,
-        scope,
-        nonce,
-        code_challenge,
-        code_challenge_method,
-    } = query;
-
-    if (
-        !email ||
-        !password ||
-        !firstName ||
-        !response_type ||
-        !client_id ||
-        !redirect_uri
-    ) {
+    if (!email || !password || !firstName) {
         throw apiError.badRequest("Missing required identity fields");
     }
 
-    if (response_type !== "code") {
-        throw apiError.badRequest(
-            `Unsupported response_type: "${response_type}". This server only supports "code".`,
-        );
-    }
-
-    const client = await verifyClient(client_id);
-
-    if (!client.redirectUris.includes(redirect_uri)) {
-        throw apiError.badRequest("Invalid redirect_uri");
-    }
+    await validateAuthorizationRequest(query);
 
     const normalizedEmail = email.toLowerCase().trim();
 
@@ -264,27 +308,25 @@ export const signupService = async (
         throw apiError.internal("Failed to register user account");
     }
 
-    const { token } = await generateToken();
-
-    await db.insert(authCodesTable).values({
-        code: token,
-        userId: newUser.id,
-        clientId: client_id,
-        redirectUri: redirect_uri,
-        expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-        scope: scope || "openid",
-        nonce: nonce || null,
-        codeChallenge: code_challenge || null,
-        codeChallengeMethod: code_challenge
-            ? code_challenge_method || "S256"
-            : null,
+    const redirectUrl = await createAuthorizationCode(newUser, query);
+    const refreshToken = await generateRefreshToken({
+        id: newUser.id,
+        role: newUser.role,
     });
+    await db
+        .update(usersTable)
+        .set({ refreshToken: await generateHashedToken(refreshToken) })
+        .where(eq(usersTable.id, newUser.id));
 
-    const redirect = new URL(redirect_uri);
-    redirect.searchParams.set("code", token);
-    if (state) redirect.searchParams.set("state", state);
-
-    return redirect;
+    const {
+        password: _password,
+        refreshToken: _storedRefreshToken,
+        verificationToken: _verificationToken,
+        resetPasswordToken: _resetPasswordToken,
+        resetPasswordExpiry: _resetPasswordExpiry,
+        ...publicUser
+    } = newUser;
+    return { redirectUrl, refreshToken, user: publicUser };
 };
 
 export const signoutService = async (id_token: string) => {
@@ -306,6 +348,10 @@ export const signoutService = async (id_token: string) => {
         .update(usersTable)
         .set({ refreshToken: null })
         .where(eq(usersTable.id, userId));
+
+    await db
+        .delete(refreshTokensTable)
+        .where(eq(refreshTokensTable.userId, userId));
 };
 
 export const tokenService = async (body: TokenType) => {
@@ -458,10 +504,12 @@ export const tokenService = async (body: TokenType) => {
             const { token: clearRefreshToken, hashedToken: secureRefreshHash } =
                 await generateToken();
 
-            await tx
-                .update(usersTable)
-                .set({ refreshToken: secureRefreshHash })
-                .where(eq(usersTable.id, user.id));
+            await tx.insert(refreshTokensTable).values({
+                token: secureRefreshHash,
+                userId: user.id,
+                clientId: client_id,
+                expiresAt: new Date(Date.now() + OIDC_REFRESH_TOKEN_TTL_MS),
+            });
 
             return {
                 id_token,
@@ -485,11 +533,32 @@ export const tokenService = async (body: TokenType) => {
 
         const targetLookupHash = await generateHashedToken(refresh_token);
 
-        const [user] = await db
+        const [storedRefreshToken] = await db
             .select()
-            .from(usersTable)
-            .where(eq(usersTable.refreshToken, targetLookupHash))
+            .from(refreshTokensTable)
+            .where(
+                and(
+                    eq(refreshTokensTable.token, targetLookupHash),
+                    eq(refreshTokensTable.clientId, client_id),
+                    gt(refreshTokensTable.expiresAt, new Date()),
+                ),
+            )
             .limit(1);
+
+        let user;
+        if (storedRefreshToken) {
+            [user] = await db
+                .select()
+                .from(usersTable)
+                .where(eq(usersTable.id, storedRefreshToken.userId))
+                .limit(1);
+        } else if (refresh_token.split(".").length !== 3) {
+            [user] = await db
+                .select()
+                .from(usersTable)
+                .where(eq(usersTable.refreshToken, targetLookupHash))
+                .limit(1);
+        }
 
         if (!user) {
             throw apiError.unauthorized("Invalid or expired refresh token");
@@ -526,11 +595,35 @@ export const tokenService = async (body: TokenType) => {
             token: newClearRefreshToken,
             hashedToken: newSecureRefreshHash,
         } = await generateToken();
+        const nextTokenExpiry = new Date(Date.now() + OIDC_REFRESH_TOKEN_TTL_MS);
 
-        await db
-            .update(usersTable)
-            .set({ refreshToken: newSecureRefreshHash })
-            .where(eq(usersTable.id, user.id));
+        if (storedRefreshToken) {
+            const [rotatedToken] = await db
+                .update(refreshTokensTable)
+                .set({
+                    token: newSecureRefreshHash,
+                    expiresAt: nextTokenExpiry,
+                })
+                .where(
+                    and(
+                        eq(refreshTokensTable.id, storedRefreshToken.id),
+                        eq(refreshTokensTable.token, targetLookupHash),
+                        gt(refreshTokensTable.expiresAt, new Date()),
+                    ),
+                )
+                .returning({ id: refreshTokensTable.id });
+
+            if (!rotatedToken) {
+                throw apiError.unauthorized("Invalid or expired refresh token");
+            }
+        } else {
+            await db.insert(refreshTokensTable).values({
+                token: newSecureRefreshHash,
+                userId: user.id,
+                clientId: client_id,
+                expiresAt: nextTokenExpiry,
+            });
+        }
 
         return {
             id_token,
@@ -560,6 +653,15 @@ export const revocationService = async ({
     }
 
     const secureTokenLookupHash = await generateHashedToken(token);
+
+    await db
+        .delete(refreshTokensTable)
+        .where(
+            and(
+                eq(refreshTokensTable.token, secureTokenLookupHash),
+                eq(refreshTokensTable.clientId, client_id),
+            ),
+        );
 
     await db
         .update(usersTable)
